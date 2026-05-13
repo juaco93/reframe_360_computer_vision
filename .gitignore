@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Local media and generated outputs
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.hevc
+*.h265
+*.jpg
+*.jpeg
+*.png
+*.webp
+!docs/**/*.png
+!examples/**/*.json
+
+# Models and training artifacts
+*.pt
+*.onnx
+*.engine
+*.torchscript
+runs/
+datasets/
+
+# Pipeline sidecars
+*.csv
+*.log
+*.err.log
+
+# Local app/editor state
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
