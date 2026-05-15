@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import csv
 import json
 import math
@@ -167,6 +168,25 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Max planned zoom-width speed in source pixels/sec; 0 disables")
     parser.add_argument("--zoom-max-accel-px-s2", type=float, default=2800.0,
                         help="Max planned zoom-width acceleration in source pixels/sec^2; 0 disables")
+    parser.add_argument("--camera-smooth-sec", type=float, default=0.6,
+                        help="Final low-pass Gaussian (centered) applied to cam_x/cam_y after "
+                             "the spring physics. Wipes out per-frame micro-jitter from detection "
+                             "noise and the 2-px snap caused by --analyze-scale<1. 0 disables.")
+    parser.add_argument("--zoom-smooth-sec", type=float, default=1.2,
+                        help="Final low-pass Gaussian applied to cam_w (zoom). Kept independent "
+                             "from --camera-smooth-sec because zoom 'breathing' is the most visible "
+                             "form of micro-shake after the GPU rescale to output size. Use at "
+                             "least 2x your --camera-smooth-sec.")
+    parser.add_argument("--sendcmd-hysteresis-px", type=int, default=0,
+                        help="When writing the direct-ffmpeg sendcmd, only emit a new crop x/y "
+                             "if it differs from the last emitted by more than this many source "
+                             "pixels. 0 = emit every frame (smoothest pans, relies on "
+                             "--camera-smooth-sec and scale_cuda's lanczos to kill residual "
+                             "shake). Raise to 2-4 only if you see chatter when fully still.")
+    parser.add_argument("--sendcmd-zoom-hysteresis-px", type=int, default=4,
+                        help="Same idea as --sendcmd-hysteresis-px but for the crop width/height "
+                             "(zoom). Zoom changes are slow, so a small dead-band here is fine "
+                             "and prevents zoom 'breathing'. Raise to 6-8 to suppress more.")
 
     # Encoding / IO
     parser.add_argument("--encoder", choices=["auto", "ffmpeg", "cv2"], default="auto",
@@ -183,10 +203,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cv-threads", type=int, default=0,
                         help="OpenCV thread count. 0 lets OpenCV choose; try 8 or 16 on a 13900K if resizing is slow.")
     parser.add_argument("--reader", choices=["cv2", "ffmpeg", "ffmpeg-cuda"], default="cv2",
-                        help="Frame reader. ffmpeg-cuda uses ffmpeg -hwaccel cuda then pipes raw BGR frames.")
-    add_bool_arg(parser, "async-read", False, "Decode/read frames on a background thread")
-    parser.add_argument("--read-queue-size", type=int, default=2, help="Async reader frame queue size")
+                        help="Frame reader for the live/Python render loop. "
+                             "ffmpeg-cuda uses NVDEC but can stall in Python paths that also pipe "
+                             "raw frames to an NVENC writer subprocess (Windows pipe back-pressure). "
+                             "The analysis pass forces ffmpeg-cuda internally when --analyze-scale<1, "
+                             "and the recommended render path is --render-direct-ffmpeg, which "
+                             "bypasses Python entirely.")
+    add_bool_arg(parser, "async-read", True, "Decode/read frames on a background thread")
+    parser.add_argument("--read-queue-size", type=int, default=4, help="Async reader frame queue size")
     parser.add_argument("--progress-every", type=int, default=60, help="Print progress every N frames")
+
+    # GPU-only fast paths
+    parser.add_argument("--analyze-scale", type=float, default=0.5,
+                        help="Decode scale for the analysis pass (0<s<=1). 0.5 halves decode bandwidth "
+                             "without affecting detection quality at imgsz=1280. Requires ffmpeg.")
+    add_bool_arg(parser, "render-direct-ffmpeg", True,
+                 "Render the planned camera path via a single NVDEC->sendcmd-crop->NVENC ffmpeg "
+                 "pipeline. Assumes the planned crops never wrap the 360 seam (true when match_rect "
+                 "is fully bounded inside [0, frame_w]).")
+    add_bool_arg(parser, "profile-cuda-sync", False,
+                 "Insert torch.cuda.synchronize() after each detection. Makes profiling timings "
+                 "accurate at the cost of GPU pipeline overlap. Off by default for max throughput.")
     return parser
 
 
@@ -766,7 +803,14 @@ class CV2Reader:
 
 
 class FFmpegRawReader:
-    def __init__(self, input_path: str, width: int, height: int, use_cuda: bool = False) -> None:
+    def __init__(
+        self,
+        input_path: str,
+        width: int,
+        height: int,
+        use_cuda: bool = False,
+        vf: Optional[str] = None,
+    ) -> None:
         if not ffmpeg_exists():
             raise RuntimeError("ffmpeg not found in PATH")
         self.width = int(width)
@@ -774,11 +818,20 @@ class FFmpegRawReader:
         self.frame_bytes = self.width * self.height * 3
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
         if use_cuda:
-            cmd += ["-hwaccel", "cuda"]
+            # When we have a CUDA filter chain (vf with scale_cuda), keep frames in GPU
+            # memory between decode and the first filter to avoid an extra download.
+            if vf and "scale_cuda" in vf:
+                cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+            else:
+                cmd += ["-hwaccel", "cuda"]
         cmd += [
             "-i", input_path,
             "-map", "0:v:0",
             "-an", "-sn",
+        ]
+        if vf:
+            cmd += ["-vf", vf]
+        cmd += [
             "-f", "rawvideo",
             "-pix_fmt", "bgr24",
             "pipe:1",
@@ -875,6 +928,334 @@ def open_frame_reader(args: argparse.Namespace, input_video: str, width: int, he
     else:
         reader_impl = FFmpegRawReader(input_video, width, height, use_cuda=True)
     return AsyncReader(reader_impl, args.read_queue_size) if args.async_read else reader_impl
+
+
+def open_scaled_frame_reader(
+    args: argparse.Namespace,
+    input_video: str,
+    src_w: int,
+    src_h: int,
+    decode_scale: float,
+) -> Tuple[Any, int, int, float]:
+    """Open a reader that produces frames at `src * decode_scale` (rounded to even).
+
+    Returns (reader, decode_w, decode_h, effective_scale). When ffmpeg-cuda is not
+    available, falls back to the unscaled reader and returns scale=1.0.
+    """
+    if decode_scale >= 0.999:
+        return open_frame_reader(args, input_video, src_w, src_h), src_w, src_h, 1.0
+
+    decode_w = max(64, (int(round(src_w * decode_scale)) // 2) * 2)
+    decode_h = max(64, (int(round(src_h * decode_scale)) // 2) * 2)
+    effective_scale = decode_w / float(src_w)
+
+    if not ffmpeg_exists():
+        print("⚠️  analyze-scale requires ffmpeg in PATH; falling back to full-resolution decode")
+        return open_frame_reader(args, input_video, src_w, src_h), src_w, src_h, 1.0
+
+    vf = f"scale_cuda={decode_w}:{decode_h}:format=nv12,hwdownload,format=nv12,format=bgr24"
+    reader_impl = FFmpegRawReader(input_video, decode_w, decode_h, use_cuda=True, vf=vf)
+    reader = AsyncReader(reader_impl, args.read_queue_size) if args.async_read else reader_impl
+    return reader, decode_w, decode_h, effective_scale
+
+
+def escape_filter_path(path: str) -> str:
+    """Escape a Windows path for inclusion in an ffmpeg filter argument."""
+    p = path.replace("\\", "/")
+    # The colon delimits filter args; escape it in the path.
+    p = p.replace(":", "\\:")
+    return p
+
+
+def write_sendcmd_from_camera_csv(
+    camera_csv_path: str,
+    sendcmd_path: str,
+    fps: float,
+    max_frames: int = -1,
+    hysteresis_px: int = 4,
+    zoom_hysteresis_px: int = 8,
+    frame_start: int = 0,
+    frame_end: int = -1,
+    time_shift: float = 0.0,
+) -> int:
+    """Convert a planned camera CSV into an FFmpeg sendcmd file that drives crop@cam.
+
+    Each line is one sendcmd interval: "T cmd1, cmd2, cmd3;". Multiple commands at the
+    same timestamp must be comma-separated on the same line — emitting them on separate
+    lines with the same timestamp confuses sendcmd's parser at scale.
+
+    NV12 requires even crop dimensions and offsets, so values are rounded to the nearest
+    even pixel. `hysteresis_px` suppresses commands whose value moves less than the
+    threshold from the last emitted value, so DC-bias near a 2-pixel grid boundary doesn't
+    flip every frame.
+    """
+    n = 0
+    seeded = False
+    last_w = last_h = last_x = last_y = None
+    with open(camera_csv_path, "r", newline="", encoding="utf-8") as src, \
+         open(sendcmd_path, "w", encoding="utf-8") as dst:
+        for row in csv.DictReader(src):
+            try:
+                frame_idx = int(float(row["frame"]))
+                cam_x = float(row["cam_x"])
+                cam_y = float(row["cam_y"])
+                cam_w = float(row["cam_w"])
+                cam_h = float(row.get("cam_h") or (cam_w * 9.0 / 16.0))
+            except (KeyError, ValueError):
+                continue
+            if frame_idx < frame_start:
+                continue
+            if frame_end >= 0 and frame_idx >= frame_end:
+                break
+            w = max(2, (int(round(cam_w)) // 2) * 2)
+            h = max(2, (int(round(cam_h)) // 2) * 2)
+            x = int(round(cam_x - w / 2.0))
+            y = int(round(cam_y - h / 2.0))
+            x = max(0, (x // 2) * 2)
+            y = max(0, (y // 2) * 2)
+
+            if seeded:
+                if abs(w - last_w) <= zoom_hysteresis_px:
+                    w = last_w
+                if abs(h - last_h) <= zoom_hysteresis_px:
+                    h = last_h
+                if abs(x - last_x) <= hysteresis_px:
+                    x = last_x
+                if abs(y - last_y) <= hysteresis_px:
+                    y = last_y
+
+            cmds: list[str] = []
+            if w != last_w:
+                cmds.append(f"crop@cam w {w}")
+                last_w = w
+            if h != last_h:
+                cmds.append(f"crop@cam h {h}")
+                last_h = h
+            if x != last_x:
+                cmds.append(f"crop@cam x {x}")
+                last_x = x
+            if y != last_y:
+                cmds.append(f"crop@cam y {y}")
+                last_y = y
+            seeded = True
+
+            if cmds:
+                t = frame_idx / max(fps, 0.001) - time_shift
+                if t < 0:
+                    t = 0.0
+                dst.write(f"{t:.6f} " + ", ".join(cmds) + ";\n")
+
+            n += 1
+            if 0 < max_frames <= n:
+                break
+    return n
+
+
+def _build_chunk_ffmpeg_cmd(
+    args: argparse.Namespace,
+    input_video: str,
+    chunk_output: str,
+    sendcmd_path: str,
+    seek_t: float,
+    duration_t: float,
+    init_w: int,
+    init_h: int,
+    init_x: int,
+    init_y: int,
+    out_w: int,
+    out_h: int,
+    codec: str,
+    include_audio: bool,
+) -> list[str]:
+    f_arg = escape_filter_path(sendcmd_path)
+    # interp_algo=lanczos applies a high-quality kernel at the downscale, which performs
+    # sub-pixel filtering across frames. Without it (default = nearest), 2-source-pixel
+    # crop hops become hard 2-pixel hops in the output - the main cause of "robotic" motion.
+    filter_str = (
+        "[0:v]scale_cuda=format=nv12,hwdownload,format=nv12,"
+        f"sendcmd=f='{f_arg}',"
+        f"crop@cam=w={init_w}:h={init_h}:x={init_x}:y={init_y}:exact=1,"
+        "format=nv12,hwupload_cuda,"
+        f"scale_cuda={out_w}:{out_h}:format=nv12:interp_algo=lanczos[v]"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+    ]
+    if seek_t > 0:
+        cmd += ["-ss", f"{seek_t:.6f}"]
+    cmd += ["-i", input_video]
+    if duration_t > 0:
+        cmd += ["-t", f"{duration_t:.6f}"]
+    cmd += ["-filter_complex", filter_str, "-map", "[v]"]
+    if include_audio:
+        cmd += ["-map", "0:a:0?", "-c:a", "copy"]
+    else:
+        cmd += ["-an"]
+    if codec in {"h264_nvenc", "hevc_nvenc", "av1_nvenc"}:
+        cmd += [
+            "-c:v", codec, "-preset", args.nvenc_preset,
+            "-rc", "vbr", "-cq", str(args.cq), "-b:v", "0",
+        ]
+    elif codec == "libx264":
+        cmd += ["-c:v", codec, "-preset", "veryfast", "-crf", str(args.crf), "-pix_fmt", "yuv420p"]
+    else:
+        cmd += ["-c:v", codec]
+    cmd += ["-movflags", "+faststart", chunk_output]
+    return cmd
+
+
+# FFmpeg's sendcmd parser starts dropping commands somewhere around 20k-50k entries.
+# Chunk well below that to leave headroom for hysteresis variance.
+DIRECT_FFMPEG_CHUNK_FRAMES = 7500
+
+
+def render_direct_ffmpeg(
+    args: argparse.Namespace,
+    input_video: str,
+    final_output_file: str,
+    camera_csv: str,
+    fps: float,
+    render_frames: int,
+    match_rect: dict[str, float],
+) -> int:
+    """Render the planned camera path with FFmpeg-only GPU pipelines (NVDEC->crop->NVENC).
+
+    For long videos the full sendcmd file would exceed FFmpeg's parser limits, so the
+    render is split into independent chunks and concatenated at the end. Assumes the
+    planned crops never wrap the 360 seam (true when clamped to match_rect).
+    """
+    if not ffmpeg_exists():
+        print("ffmpeg not in PATH; cannot use --render-direct-ffmpeg")
+        return -1
+
+    out_w, out_h = args.output_size
+    out_w = (int(out_w) // 2) * 2
+    out_h = (int(out_h) // 2) * 2
+
+    init_w = max(2, (int(round(match_rect["x2"] - match_rect["x1"])) // 2) * 2)
+    init_h = max(2, (int(round(match_rect["y2"] - match_rect["y1"])) // 2) * 2)
+    init_x = max(0, (int(round(match_rect["x1"])) // 2) * 2)
+    init_y = max(0, (int(round(match_rect["y1"])) // 2) * 2)
+
+    codec = args.video_codec
+    if codec is None:
+        if args.gpu_encode and ffmpeg_encoder_available("h264_nvenc"):
+            codec = "h264_nvenc"
+        else:
+            codec = "libx264"
+
+    base = os.path.splitext(camera_csv)[0]
+    total_frames = render_frames if render_frames < 10**12 else 10**9
+    # Probe how many frames the CSV actually has (cheap: count rows).
+    csv_frames = 0
+    with open(camera_csv, "r", newline="", encoding="utf-8") as f:
+        for _ in csv.DictReader(f):
+            csv_frames += 1
+    total_frames = min(total_frames, csv_frames)
+    if total_frames == 0:
+        print(f"No usable frames in {camera_csv}")
+        return 1
+
+    chunk_size = max(500, int(DIRECT_FFMPEG_CHUNK_FRAMES))
+    chunks: list[tuple[int, int, str, str]] = []
+    for c, f_start in enumerate(range(0, total_frames, chunk_size)):
+        f_end = min(f_start + chunk_size, total_frames)
+        sendcmd_path = f"{base}_sendcmd_{c:03d}.txt"
+        chunk_out = f"{base}_chunk{c:03d}.mp4"
+        chunks.append((f_start, f_end, sendcmd_path, chunk_out))
+
+    print(
+        f"Direct FFmpeg render: {total_frames} frame(s) in {len(chunks)} chunk(s) "
+        f"of up to {chunk_size} frames ({chunk_size/fps:.1f}s each)"
+    )
+
+    t0 = time.perf_counter()
+    for idx, (f_start, f_end, sendcmd_path, chunk_out) in enumerate(chunks):
+        seek_t = f_start / max(fps, 0.001)
+        duration_t = (f_end - f_start) / max(fps, 0.001)
+        n_written = write_sendcmd_from_camera_csv(
+            camera_csv, sendcmd_path, fps,
+            hysteresis_px=max(0, int(args.sendcmd_hysteresis_px)),
+            zoom_hysteresis_px=max(0, int(args.sendcmd_zoom_hysteresis_px)),
+            frame_start=f_start,
+            frame_end=f_end,
+            time_shift=seek_t,
+        )
+        cmd = _build_chunk_ffmpeg_cmd(
+            args, input_video, chunk_out, sendcmd_path,
+            seek_t, duration_t,
+            init_w, init_h, init_x, init_y,
+            out_w, out_h, codec,
+            include_audio=False,
+        )
+        print(f"  chunk {idx+1}/{len(chunks)}: frames [{f_start},{f_end}) "
+              f"t=[{seek_t:.2f},{seek_t+duration_t:.2f}]  sendcmd lines~{n_written}")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            print(f"chunk {idx} failed (code {proc.returncode}). Command:")
+            print(" ".join(cmd))
+            return proc.returncode
+
+    # Concat chunks (video only) into a temp file, then mux source audio in one final pass.
+    concat_list = f"{base}_concat.txt"
+    with open(concat_list, "w", encoding="utf-8") as f:
+        for _, _, _, chunk_out in chunks:
+            # ffmpeg concat demuxer needs forward slashes and quoted file paths.
+            p = chunk_out.replace("\\", "/")
+            f.write(f"file '{p}'\n")
+
+    temp_concat = f"{base}_concat_video.mp4"
+    concat_cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-f", "concat", "-safe", "0",
+        "-i", concat_list,
+        "-c", "copy",
+        "-movflags", "+faststart",
+        temp_concat,
+    ]
+    print(f"Concatenating {len(chunks)} chunk(s) -> {temp_concat}")
+    proc = subprocess.run(concat_cmd)
+    if proc.returncode != 0:
+        print(f"Concat failed (code {proc.returncode}). Chunk files preserved.")
+        return proc.returncode
+
+    # Mux audio from the original. We only want the portion the rendered video actually covers.
+    audio_duration = total_frames / max(fps, 0.001)
+    mux_cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-i", temp_concat,
+        "-i", input_video,
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-c", "copy",
+        "-t", f"{audio_duration:.6f}",
+        "-movflags", "+faststart",
+        final_output_file,
+    ]
+    print(f"Muxing source audio -> {final_output_file}")
+    proc = subprocess.run(mux_cmd)
+    if proc.returncode != 0:
+        print(f"Audio mux failed (code {proc.returncode}); the silent concat is at {temp_concat}")
+        return proc.returncode
+
+    # Cleanup chunk artifacts on success.
+    for _, _, sendcmd_path, chunk_out in chunks:
+        for p in (sendcmd_path, chunk_out):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    for p in (concat_list, temp_concat):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+    elapsed = time.perf_counter() - t0
+    fps_eff = total_frames / max(elapsed, 0.001)
+    print(f"\nDirect FFmpeg render elapsed: {elapsed:.2f}s ({fps_eff:.2f} fps for {total_frames} frame(s))")
+    print(f"Final file saved as: {final_output_file}")
+    return 0
 
 
 def open_output_writer(
@@ -1140,6 +1521,24 @@ def plan_camera_path(
             float(cam_x[i]), float(cam_y[i]), float(cam_w[i]), match_rect, output_aspect
         )
 
+    # Final low-pass on the planned camera path. The spring physics above leaves residual
+    # sub-pixel oscillation when the target is noisy (typical with detection noise + the
+    # 2-source-pixel quantization from --analyze-scale<1). A short Gaussian here flattens
+    # that into a steady output while preserving real pans and zooms. Zoom is smoothed
+    # extra-heavily because zoom shimmer survives the GPU rescale much more than pans do.
+    cam_smooth_frames = max(0.0, float(args.camera_smooth_sec) * fps / 2.0)
+    zoom_smooth_frames = max(cam_smooth_frames, float(args.zoom_smooth_sec) * fps / 2.0)
+    if cam_smooth_frames > 0.5 and n >= 3:
+        cam_x = gaussian_smooth(cam_x, cam_smooth_frames)
+        cam_y = gaussian_smooth(cam_y, cam_smooth_frames)
+    if zoom_smooth_frames > 0.5 and n >= 3:
+        cam_w = gaussian_smooth(cam_w, zoom_smooth_frames)
+    if (cam_smooth_frames > 0.5 or zoom_smooth_frames > 0.5) and n >= 3:
+        for i in range(n):
+            cam_x[i], cam_y[i], cam_w[i] = clamp_crop_to_match_rect(
+                float(cam_x[i]), float(cam_y[i]), float(cam_w[i]), match_rect, output_aspect
+            )
+
     planned: list[dict[str, Any]] = []
     for i, row in enumerate(rows):
         planned.append({
@@ -1260,7 +1659,7 @@ def run_analysis_pass(
                 else:
                     roi_misses = 0
 
-            if torch is not None and has_cuda_device(args.device):
+            if args.profile_cuda_sync and torch is not None and has_cuda_device(args.device):
                 try:
                     torch.cuda.synchronize()
                 except Exception:
@@ -1499,19 +1898,32 @@ def setup_camera_params(video_path: str) -> dict[str, Any]:
             ratio,
             frame.shape[1],
             frame.shape[0],
-            "SETUP 1/2 - MATCH AREA",
+            "SETUP 1/3 - MATCH AREA",
             "Draw the 16:9 match rectangle. Camera and detections stay inside it.",
             (0, 255, 0),
             aspect=aspect,
             allow_skip=False,
+        )
+        zoom_rect = _select_rect_interactive(
+            display_frame,
+            ratio,
+            frame.shape[1],
+            frame.shape[0],
+            "SETUP 2/3 - MAX ZOOM",
+            "Draw the most zoomed-in 16:9 view (smaller = tighter on the ball). "
+            "Press S to skip and use 60% of the match area.",
+            (0, 200, 255),
+            aspect=aspect,
+            allow_skip=True,
+            overlay_rect=match_rect,
         )
         ball_rect = _select_rect_interactive(
             display_frame,
             ratio,
             frame.shape[1],
             frame.shape[0],
-            "SETUP 2/2 - BALL SAMPLE",
-            "Draw a tight box around the ball for visual re-ranking.",
+            "SETUP 3/3 - BALL SAMPLE",
+            "Draw a tight box around the ball for visual re-ranking. Press S to skip.",
             (0, 0, 255),
             aspect=None,
             allow_skip=True,
@@ -1523,14 +1935,21 @@ def setup_camera_params(video_path: str) -> dict[str, Any]:
     rect_w = match_rect["x2"] - match_rect["x1"]
     rect_h = match_rect["y2"] - match_rect["y1"]
     width_default = int(min(rect_w, rect_h * aspect))
+    if zoom_rect is not None:
+        zoom_w_raw = zoom_rect["x2"] - zoom_rect["x1"]
+        width_zoom = int(max(320, min(width_default, zoom_w_raw)))
+    else:
+        width_zoom = max(640, int(width_default * 0.6))
     config: dict[str, Any] = {
         "input_width": int(frame.shape[1]),
         "input_height": int(frame.shape[0]),
         "match_rect": {**match_rect, "aspect": aspect},
         "home_rect": {**match_rect, "aspect": aspect},
         "width_default": max(640, width_default),
-        "width_zoom": max(640, int(width_default * 0.6)),
+        "width_zoom": max(320, width_zoom),
     }
+    if zoom_rect is not None:
+        config["zoom_rect"] = {**zoom_rect, "aspect": aspect}
     if ball_rect is not None:
         sample = encode_ball_sample(frame, ball_rect)
         if sample is not None:
@@ -1706,6 +2125,19 @@ def main() -> int:
         return 0
 
     if args.render_from_camera_csv:
+        if args.render_direct_ffmpeg:
+            rc = render_direct_ffmpeg(
+                args,
+                input_video,
+                final_output_file,
+                args.render_from_camera_csv,
+                fps,
+                render_frames,
+                match_rect,
+            )
+            if rc >= 0:
+                return rc
+            print("Direct-ffmpeg render unavailable; falling back to Python render path")
         return render_from_camera_csv(
             args,
             input_video,
@@ -1718,14 +2150,16 @@ def main() -> int:
             render_frames,
         )
 
+    need_analysis = bool(args.analyze_only or args.two_pass)
+    analysis_scale_req = max(0.05, min(1.0, float(args.analyze_scale))) if need_analysis else 1.0
     try:
-        if args.reader == "cv2":
-            reader_impl = CV2Reader(input_video)
-        elif args.reader == "ffmpeg":
-            reader_impl = FFmpegRawReader(input_video, width, height, use_cuda=False)
+        if need_analysis and analysis_scale_req < 0.999:
+            reader, dec_w, dec_h, eff_scale = open_scaled_frame_reader(
+                args, input_video, width, height, analysis_scale_req
+            )
         else:
-            reader_impl = FFmpegRawReader(input_video, width, height, use_cuda=True)
-        reader = AsyncReader(reader_impl, args.read_queue_size) if args.async_read else reader_impl
+            reader = open_frame_reader(args, input_video, width, height)
+            dec_w, dec_h, eff_scale = width, height, 1.0
     except Exception as exc:
         print(f"âŒ Error: Could not initialize reader '{args.reader}': {exc}")
         return 1
@@ -1756,23 +2190,48 @@ def main() -> int:
     if args.analyze_only or args.two_pass:
         analysis_csv = args.analysis_csv or default_sidecar_path(final_output_file, "analysis")
         camera_csv = args.camera_csv or default_sidecar_path(final_output_file, "camera")
+        if eff_scale < 1.0:
+            print(
+                f"Analyze decode scale={eff_scale:.3f} -> {dec_w}x{dec_h} "
+                f"(source {width}x{height}); ball coords are unscaled in the analysis CSV."
+            )
         print(f"Analyzing timeline -> {analysis_csv}")
         t_analyze = time.perf_counter()
-        rows, stats = run_analysis_pass(
-            args,
-            reader,
-            model,
-            fps,
-            render_frames,
-            width,
-            height,
-            match_rect,
-            home_x,
-            home_y,
-            w_wide,
-            ball_template,
-            use_half,
-        )
+
+        if eff_scale < 1.0:
+            # Run analysis in decode-space (smaller frames) and unscale coords afterwards
+            # so the camera planner and renderer continue to operate in source pixels.
+            scaled_match_rect = normalize_rect(
+                {k: float(v) * eff_scale for k, v in match_rect.items()}, dec_w, dec_h
+            )
+            scaled_home_x = home_x * eff_scale
+            scaled_home_y = home_y * eff_scale
+            scaled_w_wide = w_wide * eff_scale
+            analysis_args = copy.copy(args)
+            analysis_args.roi_min_width = max(64, int(round(args.roi_min_width * eff_scale)))
+            analysis_args.motion_width = max(64, int(round(args.motion_width * eff_scale)))
+            rows, stats = run_analysis_pass(
+                analysis_args, reader, model, fps, render_frames,
+                dec_w, dec_h,
+                scaled_match_rect, scaled_home_x, scaled_home_y, scaled_w_wide,
+                ball_template, use_half,
+            )
+            unscale = 1.0 / eff_scale
+            for row in rows:
+                for key in ("ball_x", "ball_y", "motion_x", "motion_y"):
+                    raw = row.get(key)
+                    if raw in (None, ""):
+                        continue
+                    try:
+                        row[key] = f"{float(raw) * unscale:.4f}"
+                    except (TypeError, ValueError):
+                        pass
+        else:
+            rows, stats = run_analysis_pass(
+                args, reader, model, fps, render_frames,
+                width, height, match_rect, home_x, home_y, w_wide,
+                ball_template, use_half,
+            )
         reader.release()
         write_analysis_csv(analysis_csv, rows)
         planned = plan_camera_path(
@@ -1796,6 +2255,19 @@ def main() -> int:
         print(f"Camera path -> {camera_csv}")
         if args.analyze_only and not args.two_pass:
             return 0
+        if args.render_direct_ffmpeg:
+            rc = render_direct_ffmpeg(
+                args,
+                input_video,
+                final_output_file,
+                camera_csv,
+                fps,
+                min(render_frames, len(planned)),
+                match_rect,
+            )
+            if rc >= 0:
+                return rc
+            print("Direct-ffmpeg render unavailable; falling back to Python render path")
         return render_from_camera_csv(
             args,
             input_video,
@@ -1924,8 +2396,7 @@ def main() -> int:
                     else:
                         roi_misses = 0
 
-                if torch is not None and has_cuda_device(args.device):
-                    # Keeps profiling honest; remove if you prefer max async throughput over exact timing.
+                if args.profile_cuda_sync and torch is not None and has_cuda_device(args.device):
                     try:
                         torch.cuda.synchronize()
                     except Exception:

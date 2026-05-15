@@ -68,21 +68,16 @@ The setup wizard also lets you draw a tight ball sample. That sample can be used
   --ball-class 0 `
   --imgsz 1280 `
   --detect-every 2 `
-  --detect-width 0 `
-  --encoder auto `
-  --gpu-encode `
-  --reader cv2 `
-  --async-read `
-  --read-queue-size 2
+  --detect-width 0
 ```
 
-## Two-Pass Future-Aware Render
+The defaults now use the GPU pipeline (`--async-read`, `--analyze-scale 0.5`, `--render-direct-ffmpeg`). On an RTX 3080 Ti the analysis pass runs at ~50 fps (NVDEC + half-resolution decode) and the planned render at ~90+ fps on 8K HEVC 10-bit footage, so a 53-minute 8K source two-pass renders in roughly 80 minutes instead of multiple hours.
 
-The highest-quality path is two-pass:
+## Two-Pass Future-Aware Render (Recommended Fast Path)
 
-1. Analyze the whole video and write detections/motion to CSV.
+1. Analyze the whole video at half resolution and write detections/motion to CSV.
 2. Plan a smooth camera path with future lookahead.
-3. Render from the planned path.
+3. Render from the planned path with a single NVDEC -> sendcmd-crop -> NVENC FFmpeg pipeline (no Python in the render loop).
 
 Single command:
 
@@ -95,13 +90,15 @@ Single command:
   --imgsz 1280 `
   --detect-every 2 `
   --detect-width 0 `
-  --encoder auto `
-  --gpu-encode `
-  --reader cv2 `
-  --async-read `
-  --read-queue-size 2 `
   --two-pass
 ```
+
+Performance flags (all on by default):
+
+- `--analyze-scale 0.5` decodes the analysis pass at half source resolution via NVDEC + `scale_cuda`. YOLO already downsamples to `--imgsz`, so detection quality is preserved. Use `1.0` to disable.
+- `--render-direct-ffmpeg` runs the render pass entirely inside FFmpeg (no Python frame loop): NVDEC -> CPU NV12 crop driven by an `sendcmd` table generated from the camera CSV -> NVENC. Requires that the planned crops never wrap the 360 seam, which is true whenever `match_rect` is bounded inside `[0, frame_w]`. Use `--no-render-direct-ffmpeg` to fall back to the legacy Python crop/resize/write loop.
+- `--async-read` and `--read-queue-size 4` overlap decoding with detection.
+- `--reader` controls the live/Python-loop reader only (default `cv2`). The analysis pass uses NVDEC unconditionally when `--analyze-scale<1`. Avoid `--reader ffmpeg-cuda` when running the legacy Python render loop on Windows: piping 8K BGR frames between two ffmpeg subprocesses and Python back-pressures the OS pipe buffer.
 
 ### Tune Camera Motion Without Rerunning YOLO
 
@@ -128,17 +125,13 @@ Re-plan camera motion from the existing analysis:
   --smooth-sec 1.6
 ```
 
-Render from the planned camera path:
+Render from the planned camera path (uses the fast direct-FFmpeg path by default):
 
 ```powershell
 .\.venv\Scripts\python.exe .\ball_tracker_360_fast.py .\0508.mp4 `
   --config .\match_setup.json `
   --output .\match_smoother_4k.mp4 `
-  --render-from-camera-csv .\match_camera_smoother.csv `
-  --encoder auto `
-  --gpu-encode `
-  --reader cv2 `
-  --async-read
+  --render-from-camera-csv .\match_camera_smoother.csv
 ```
 
 ## Fine-Tuning Workflow
@@ -208,7 +201,9 @@ Use the trained model:
 - `--async-read` overlaps video decode with processing.
 - `--two-pass` enables future-aware camera planning.
 - `--lookahead-sec` controls anticipation.
-- `--smooth-sec` controls centered future/past smoothing.
+- `--smooth-sec` controls centered future/past smoothing of the ball/target path.
+- `--camera-smooth-sec 0.4` is a final low-pass on `cam_x/cam_y/cam_w` after the spring physics. Wipes out per-frame micro-jitter from detection noise and the 2-source-pixel snap that `--analyze-scale<1` introduces. Set to `0` to disable.
+- `--sendcmd-hysteresis-px 2` only emits a new direct-FFmpeg crop coord when it differs from the last emitted value by more than this many source pixels. Eliminates DC-bias chatter near the NV12 even-pixel grid; raise to 3-4 if you still see micro-shake.
 
 ## Notes
 
